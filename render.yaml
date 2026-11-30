@@ -1,10 +1,10 @@
 services:
   - type: worker
-    name: digitalperks-echo-bot
+    name: digitalperkss-echo-bot
     runtime: python
-    plan: 0.5c-512mb
-    buildCommand: "python -m py_compile 'bot[1].py'"
-    startCommand: "python 'bot[1].py'"
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
