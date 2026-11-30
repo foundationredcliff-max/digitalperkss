@@ -16,14 +16,14 @@ Use Python 3.10 or newer. Set the token as an environment variable, then run:
 
 ```bash
 export TELEGRAM_BOT_TOKEN="your-token-from-BotFather"
-python bot.py
+python "bot[1].py"
 ```
 
 On Windows PowerShell:
 
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = "your-token-from-BotFather"
-python bot.py
+python "bot[1].py"
 ```
 
 Keep the terminal open while you want the bot running. Do not put your real
@@ -33,11 +33,11 @@ token in `bot.py`, `README.md`, or a committed `.env` file.
 
 Create a new empty GitHub repository, then upload these project files:
 
-- `bot.py`
-- `requirements.txt`
-- `.env.example`
-- `.gitignore`
-- `README.md`
+- `bot[1].py`
+- `requirements[1].txt`
+- `.env[1].example`
+- `.gitignore[1].gitignore`
+- `README[1].md`
 - `.replit`
 
 The `.gitignore` excludes `.env` so a local token file is not accidentally
@@ -51,9 +51,8 @@ create a new one.
 3. Run the app. Check the console for `Telegram bot is starting.`
 4. Message your bot in Telegram and send `/start`.
 
-To keep the bot running continuously after publishing, use a **Reserved VM**
-deployment. The included `.replit` file sets the production command to
-`python bot.py`.
+The Replit run command starts `bot[1].py`. Only one running copy should poll
+this bot token at a time.
 
 ## Notes
 
