@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -40,10 +41,45 @@ from digital_perks.payments.binance_pay import BinancePay
 from digital_perks.payments.bsc import BscVerifier
 from digital_perks.telegram_format import render_custom_emojis
 
+# uvloop is a drop-in, faster event loop (Linux/macOS). Optional.
+try:
+    import uvloop
+except ImportError:  # pragma: no cover
+    uvloop = None
+
 logging.basicConfig(level=get_settings().log_level.upper())
 logger = logging.getLogger("digital_perks.bot")
 settings = get_settings()
 router = Router()
+
+# --------------------------------------------------------------------------
+# Tunables
+# --------------------------------------------------------------------------
+SETTINGS_TTL = 15.0      # seconds a shop setting is cached
+EMOJI_TTL = 60.0         # seconds the custom emoji map is cached
+STATS_TTL = 20.0         # seconds the public stats are cached
+SLOW_UPDATE_MS = 300     # log updates slower than this
+PRODUCT_LIMIT = 50       # max products listed per view (lower = faster)
+
+# Settings that affect where money goes are always read fresh.
+FRESH_SETTINGS = {"usdt_wallet", "bsc_confirmations"}
+
+# --------------------------------------------------------------------------
+# Tiny in-process TTL cache
+# --------------------------------------------------------------------------
+_cache: dict[str, tuple[float, object]] = {}
+
+
+def _cache_get(key: str):
+    hit = _cache.get(key)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    return None
+
+
+def _cache_set(key: str, value, ttl: float):
+    _cache[key] = (time.monotonic() + ttl, value)
+    return value
 
 
 class CheckoutState(StatesGroup):
@@ -52,8 +88,22 @@ class CheckoutState(StatesGroup):
     waiting_for_support = State()
 
 
-def main_menu() -> InlineKeyboardMarkup:
-    rows = [
+class TimingMiddleware(BaseMiddleware):
+    """Logs slow updates so you can see what actually needs tuning."""
+
+    async def __call__(self, handler, event, data):
+        start = time.perf_counter()
+        try:
+            return await handler(event, data)
+        finally:
+            ms = (time.perf_counter() - start) * 1000
+            if ms > SLOW_UPDATE_MS:
+                logger.warning("slow update %s: %.0f ms", type(event).__name__, ms)
+
+
+# Built once instead of on every call.
+_MAIN_MENU = InlineKeyboardMarkup(
+    inline_keyboard=[
         [
             InlineKeyboardButton(text="Shop", callback_data="menu:shop"),
             InlineKeyboardButton(text="Categories", callback_data="menu:categories"),
@@ -71,17 +121,31 @@ def main_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Support", callback_data="menu:support"),
         ],
     ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+)
+
+
+def main_menu() -> InlineKeyboardMarkup:
+    return _MAIN_MENU
 
 
 async def _setting(session, key: str, default: str) -> str:
+    if key not in FRESH_SETTINGS:
+        cached = _cache_get(f"setting:{key}")
+        if cached is not None:
+            return cached
     row = await session.get(ShopSetting, key)
-    return row.value if row else default
+    value = row.value if row else default
+    if key not in FRESH_SETTINGS:
+        _cache_set(f"setting:{key}", value, SETTINGS_TTL)
+    return value
 
 
 async def _emoji_ids(session) -> dict[str, str]:
+    cached = _cache_get("emoji_ids")
+    if cached is not None:
+        return cached
     rows = (await session.scalars(select(CustomEmoji))).all()
-    return {row.label: row.emoji_id for row in rows}
+    return _cache_set("emoji_ids", {row.label: row.emoji_id for row in rows}, EMOJI_TTL)
 
 
 async def _send_formatted(message: Message, text: str, emoji_ids: dict[str, str], **kwargs) -> None:
@@ -96,10 +160,13 @@ async def ensure_customer(user, start_param: str | None = None) -> Customer:
     async with SessionLocal() as session:
         customer = await session.get(Customer, user.id)
         if customer:
-            customer.username = user.username
-            customer.first_name = user.first_name or ""
-            await session.commit()
-            await session.refresh(customer)
+            # Only write when something actually changed (common case = read only).
+            first_name = user.first_name or ""
+            if customer.username != user.username or customer.first_name != first_name:
+                customer.username = user.username
+                customer.first_name = first_name
+                await session.commit()
+                await session.refresh(customer)
             return customer
         referrer = None
         if start_param:
@@ -133,9 +200,14 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
     args = (message.text or "").split(maxsplit=1)
     start_param = args[1] if len(args) > 1 else None
-    await ensure_customer(message.from_user, start_param)
-    async with SessionLocal() as session:
-        shop_name = await _setting(session, "shop_name", settings.shop_name)
+    # Independent work runs concurrently.
+    async def _shop_name() -> str:
+        async with SessionLocal() as session:
+            return await _setting(session, "shop_name", settings.shop_name)
+
+    _, shop_name = await asyncio.gather(
+        ensure_customer(message.from_user, start_param), _shop_name()
+    )
     await message.answer(f"Welcome to {shop_name}. Choose an option:", reply_markup=main_menu())
 
 
@@ -147,9 +219,9 @@ async def menu(message: Message, state: FSMContext):
 
 @router.message(Command("subscribe"))
 async def subscribe(message: Message):
-    customer = await ensure_customer(message.from_user)
+    await ensure_customer(message.from_user)
     async with SessionLocal() as session:
-        row = await session.get(Customer, customer.telegram_id)
+        row = await session.get(Customer, message.from_user.id)
         row.marketing_opt_in = True
         await session.commit()
     await message.answer("You are subscribed to shop updates. Use /unsubscribe at any time.")
@@ -157,9 +229,9 @@ async def subscribe(message: Message):
 
 @router.message(Command("unsubscribe"))
 async def unsubscribe(message: Message):
-    customer = await ensure_customer(message.from_user)
+    await ensure_customer(message.from_user)
     async with SessionLocal() as session:
-        row = await session.get(Customer, customer.telegram_id)
+        row = await session.get(Customer, message.from_user.id)
         row.marketing_opt_in = False
         await session.commit()
     await message.answer("Shop updates have been turned off.")
@@ -201,7 +273,9 @@ async def show_products(message: Message, query=None, *, hot: bool = False, cate
             statement = statement.where(Product.is_hot.is_(True))
         if category_id is not None:
             statement = statement.where(Product.category_id == category_id)
-        products = (await session.scalars(statement.order_by(Product.created_at.desc()).limit(50))).all()
+        products = (
+            await session.scalars(statement.order_by(Product.created_at.desc()).limit(PRODUCT_LIMIT))
+        ).all()
     if not products:
         await message.answer("There are no available products in this section yet.", reply_markup=main_menu())
         return
@@ -253,11 +327,11 @@ async def product_detail(callback: CallbackQuery, state: FSMContext):
     product_id = int(callback.data.split(":", 1)[1])
     async with SessionLocal() as session:
         product = await session.get(Product, product_id)
-        emoji_ids = await _emoji_ids(session)
         available = bool(product and product.is_active and product.stock > 0)
         if not product or not available:
             await callback.message.answer("This product is currently unavailable.")
             return
+        emoji_ids = await _emoji_ids(session)
         text = f"⭐ {product.name}\n\n{product.description}\n\nPrice: {product.price_usdt} USDT\nAvailable: {product.stock}"
         rendered, entity_data = render_custom_emojis(text, emoji_ids)
         entities = [MessageEntity(**entity) for entity in entity_data]
@@ -266,18 +340,21 @@ async def product_detail(callback: CallbackQuery, state: FSMContext):
                 0,
                 MessageEntity(type="custom_emoji", offset=0, length=1, custom_emoji_id=product.custom_emoji_id),
             )
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="Continue to payment", callback_data=f"buy:{product.id}")],
-                [InlineKeyboardButton(text="Back to shop", callback_data="menu:shop")],
-            ]
+        image_url = product.image_url
+        product_pk = product.id
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Continue to payment", callback_data=f"buy:{product_pk}")],
+            [InlineKeyboardButton(text="Back to shop", callback_data="menu:shop")],
+        ]
+    )
+    # Session is released before the Telegram network call.
+    if image_url:
+        await callback.message.answer_photo(
+            image_url, caption=rendered, caption_entities=entities or None, reply_markup=keyboard
         )
-        if product.image_url:
-            await callback.message.answer_photo(
-                product.image_url, caption=rendered, caption_entities=entities or None, reply_markup=keyboard
-            )
-        else:
-            await callback.message.answer(rendered, entities=entities or None, reply_markup=keyboard)
+    else:
+        await callback.message.answer(rendered, entities=entities or None, reply_markup=keyboard)
 
 
 async def _points_row(session, user_id: int, product_id: int, use_points: bool):
@@ -301,12 +378,14 @@ async def toggle_points(callback: CallbackQuery, state: FSMContext):
         if not product or not customer:
             await callback.answer("Product not found.", show_alert=True)
             return
+        loyalty_config = await load_loyalty_config(session)  # loaded once
+        loyalty_balance = customer.loyalty_points
         amount = product.price_usdt
         coupon = await session.get(Coupon, data["coupon_id"]) if data.get("coupon_id") else None
         if coupon:
             discount = amount * coupon.discount_value / Decimal("100") if coupon.discount_type == "percent" else coupon.discount_value
             amount = max(amount - discount, Decimal("0"))
-        points, discount = redemption_for(customer.loyalty_points, amount, await load_loyalty_config(session))
+        points, discount = redemption_for(loyalty_balance, amount, loyalty_config)
         if use_points:
             if points <= 0:
                 await callback.answer("No points can be applied to this order.", show_alert=True)
@@ -316,7 +395,7 @@ async def toggle_points(callback: CallbackQuery, state: FSMContext):
     rows = []
     for row in callback.message.reply_markup.inline_keyboard:
         if row and (row[0].callback_data or "").startswith("points:"):
-            label = f"{'✅ ' if use_points else ''}Use loyalty points ({customer.loyalty_points})"
+            label = f"{'✅ ' if use_points else ''}Use loyalty points ({loyalty_balance})"
             row = [InlineKeyboardButton(text=label, callback_data=row[0].callback_data)]
         rows.append(row)
     await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -432,7 +511,8 @@ async def apply_coupon(message: Message, state: FSMContext, bot: Bot):
             return
         wallet = await _setting(session, "usdt_wallet", settings.usdt_bep20_wallet)
         points_row = await _points_row(session, message.from_user.id, product_id, bool(data.get("use_points")))
-    await state.update_data(coupon_id=coupon.id)
+        coupon_pk = coupon.id
+    await state.update_data(coupon_id=coupon_pk)
     await state.set_state(None)
     payment_rows = []
     if wallet:
@@ -496,14 +576,16 @@ async def _make_order(
     if amount < 0:
         raise ValueError("Discounted total cannot be negative.")
     points_used, points_discount = 0, Decimal("0")
+    loyalty_config = None
     if use_points and amount > 0:
+        loyalty_config = await load_loyalty_config(session)  # loaded once, reused below
         locked_customer = await session.scalar(
             select(Customer).where(Customer.telegram_id == customer_id).with_for_update()
         )
         points_used, points_discount = redemption_for(
             locked_customer.loyalty_points if locked_customer else 0,
             amount,
-            await load_loyalty_config(session),
+            loyalty_config,
         )
         if points_used <= 0:
             raise ValueError("No loyalty points can be applied to this order.")
@@ -528,7 +610,7 @@ async def _make_order(
     session.add(order)
     await session.flush()
     if points_used:
-        await redeem_for_order(session, customer_id, order, await load_loyalty_config(session))
+        await redeem_for_order(session, customer_id, order, loyalty_config)
     if coupon:
         if amount == 0:
             coupon.uses += 1
@@ -643,6 +725,8 @@ async def verify_usdt_hash(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     order_id = data.get("order_id")
     tx_hash = (message.text or "").strip().lower()
+
+    # ---- Phase 1: read + validate (short DB session, no locks held) --------
     async with SessionLocal() as session:
         order = await session.get(Order, order_id)
         if not order or order.customer_id != message.from_user.id or order.status != "pending":
@@ -652,22 +736,39 @@ async def verify_usdt_hash(message: Message, state: FSMContext, bot: Bot):
         if order.expires_at and order.expires_at < datetime.now(timezone.utc):
             await message.answer("This order has expired. Start checkout again before making a payment.")
             return
+        existing_order_id = await session.scalar(
+            select(Payment.order_id).where(func.lower(Payment.transaction_hash) == tx_hash)
+        )
+        if existing_order_id is not None and existing_order_id != order.id:
+            await message.answer("That transaction hash has already been used for an order.")
+            return
+        wallet = order.payment_wallet or await _setting(session, "usdt_wallet", settings.usdt_bep20_wallet)
+        required = int(await _setting(session, "bsc_confirmations", str(settings.bsc_confirmations)))
+        order_amount = order.amount_usdt
+
+    # ---- Phase 2: slow network call with NO connection or lock held --------
+    verifier = BscVerifier(
+        settings.bsc_rpc_url, settings.usdt_bep20_contract, wallet, required
+    )
+    try:
+        result = await verifier.verify(tx_hash, order_amount)
+    except Exception:
+        logger.warning("BSC RPC verification failed for order_id=%s", order_id)
+        await message.answer("The BNB Smart Chain node could not be reached. No payment was accepted. Please retry shortly.")
+        return
+
+    # ---- Phase 3: write results (short DB session, locks only here) --------
+    async with SessionLocal() as session:
+        order = await session.get(Order, order_id)
+        if not order or order.customer_id != message.from_user.id or order.status != "pending":
+            await state.clear()
+            await message.answer("This pending order is no longer available.")
+            return
         existing = await session.scalar(
             select(Payment).where(func.lower(Payment.transaction_hash) == tx_hash).with_for_update()
         )
         if existing and existing.order_id != order.id:
             await message.answer("That transaction hash has already been used for an order.")
-            return
-        wallet = order.payment_wallet or await _setting(session, "usdt_wallet", settings.usdt_bep20_wallet)
-        required = int(await _setting(session, "bsc_confirmations", str(settings.bsc_confirmations)))
-        verifier = BscVerifier(
-            settings.bsc_rpc_url, settings.usdt_bep20_contract, wallet, required
-        )
-        try:
-            result = await verifier.verify(tx_hash, order.amount_usdt)
-        except Exception:
-            logger.warning("BSC RPC verification failed for order_id=%s", order.id)
-            await message.answer("The BNB Smart Chain node could not be reached. No payment was accepted. Please retry shortly.")
             return
         prior_log = await session.scalar(
             select(PaymentVerificationLog)
@@ -750,35 +851,37 @@ async def verify_usdt_hash(message: Message, state: FSMContext, bot: Bot):
 
 async def show_orders(user_id: int, message: Message):
     async with SessionLocal() as session:
+        # Single JOIN instead of one query per order (N+1).
         rows = (
-            await session.scalars(
-                select(Order).where(Order.customer_id == user_id).order_by(Order.created_at.desc()).limit(20)
+            await session.execute(
+                select(Order, Product.name)
+                .join(Product, Product.id == Order.product_id, isouter=True)
+                .where(Order.customer_id == user_id)
+                .order_by(Order.created_at.desc())
+                .limit(20)
             )
         ).all()
-        products = {row.id: await session.get(Product, row.product_id) for row in rows}
     if not rows:
         await message.answer("You do not have any orders yet.", reply_markup=main_menu())
         return
-    lines = []
-    for order in rows:
-        product = products.get(order.id)
-        lines.append(
-            f"{order.order_code} — {product.name if product else 'Product'} — {order.amount_usdt} USDT — {order.status}"
-        )
+    lines = [
+        f"{order.order_code} — {name or 'Product'} — {order.amount_usdt} USDT — {order.status}"
+        for order, name in rows
+    ]
     await message.answer("\n".join(lines), reply_markup=main_menu())
 
 
 async def show_profile(user_id: int, message: Message):
     async with SessionLocal() as session:
         customer = await session.get(Customer, user_id)
-        count = await session.scalar(
-            select(func.count(Order.id)).where(Order.customer_id == user_id, Order.status.in_(["paid", "delivered"]))
-        )
-        spent = await session.scalar(
-            select(func.coalesce(func.sum(Order.amount_usdt), 0)).where(
-                Order.customer_id == user_id, Order.status.in_(["paid", "delivered"])
+        # count + sum in one query instead of two.
+        count, spent = (
+            await session.execute(
+                select(func.count(Order.id), func.coalesce(func.sum(Order.amount_usdt), 0)).where(
+                    Order.customer_id == user_id, Order.status.in_(["paid", "delivered"])
+                )
             )
-        )
+        ).one()
         history = (
             await session.execute(
                 select(LoyaltyTransaction, Order.order_code)
@@ -809,30 +912,29 @@ async def show_referral(user_id: int, message: Message, bot: Bot):
         enabled = (await _setting(session, "referrals_enabled", "true")).lower() == "true"
         reward = await _setting(session, "referral_reward_percent", "5")
         config = await load_referral_config(session)
-        qualified = int(
-            await session.scalar(
-                select(func.count(ReferralQualification.id)).where(ReferralQualification.referrer_id == user_id)
-            )
-            or 0
-        )
-        earned = int(
-            await session.scalar(
+        # qualified + earned in one query instead of two.
+        qualified_raw, earned_raw = (
+            await session.execute(
                 select(
+                    func.count(ReferralQualification.id),
                     func.coalesce(
                         func.sum(
                             ReferralQualification.inviter_points + ReferralQualification.milestone_points
                         ),
                         0,
-                    )
+                    ),
                 ).where(ReferralQualification.referrer_id == user_id)
             )
-            or 0
-        )
+        ).one()
+        qualified = int(qualified_raw or 0)
+        earned = int(earned_raw or 0)
+        referral_code = customer.referral_code
+        referral_balance = customer.referral_balance
     if not enabled:
         await message.answer("Referrals are currently disabled.", reply_markup=main_menu())
         return
-    bot_user = await bot.get_me()
-    link = f"https://t.me/{bot_user.username}?start={customer.referral_code}"
+    bot_user = await bot.me()  # cached by aiogram after the first call
+    link = f"https://t.me/{bot_user.username}?start={referral_code}"
     points_text = ""
     if config.inviter_points or config.invitee_points or config.milestones:
         upcoming = next(((t, p) for t, p in config.milestones if t > qualified), None)
@@ -845,18 +947,28 @@ async def show_referral(user_id: int, message: Message, bot: Bot):
             points_text += f"\nNext milestone: {upcoming[0]} qualified friends for +{upcoming[1]} points ({upcoming[0] - qualified} to go)"
     await message.answer(
         f"Your referral link:\n{link}\n\nInvited customers: {count or 0}\nReward rate: {reward}% of eligible completed purchases\n"
-        f"Referral balance: {customer.referral_balance} USDT{points_text}",
+        f"Referral balance: {referral_balance} USDT{points_text}",
         reply_markup=main_menu(),
     )
 
 
 async def show_stats(message: Message):
-    async with SessionLocal() as session:
-        order_count = await session.scalar(select(func.count(Order.id)).where(Order.status.in_(["paid", "delivered"])))
-        customer_count = await session.scalar(select(func.count(Customer.telegram_id)))
-        revenue = await session.scalar(
-            select(func.coalesce(func.sum(Order.amount_usdt), 0)).where(Order.status.in_(["paid", "delivered"]))
-        )
+    cached = _cache_get("stats")
+    if cached is None:
+        async with SessionLocal() as session:
+            done = Order.status.in_(["paid", "delivered"])
+            # Three aggregates in one round trip.
+            row = (
+                await session.execute(
+                    select(
+                        select(func.count(Order.id)).where(done).scalar_subquery(),
+                        select(func.count(Customer.telegram_id)).scalar_subquery(),
+                        select(func.coalesce(func.sum(Order.amount_usdt), 0)).where(done).scalar_subquery(),
+                    )
+                )
+            ).one()
+        cached = _cache_set("stats", tuple(row), STATS_TTL)
+    order_count, customer_count, revenue = cached
     await message.answer(
         f"Shop statistics\nCompleted orders: {order_count or 0}\nCustomers: {customer_count or 0}\nVerified revenue: {revenue or 0} USDT",
         reply_markup=main_menu(),
@@ -882,11 +994,15 @@ async def create_support_ticket(message: Message, state: FSMContext, bot: Bot):
         ticket_id = ticket.id
     await state.clear()
     await message.answer(f"Support ticket #{ticket_id} has been opened. We will reply here.", reply_markup=main_menu())
-    for admin_id in settings.admin_ids:
+
+    async def _notify(admin_id: int):
         try:
             await bot.send_message(admin_id, f"New support ticket #{ticket_id} from {customer.telegram_id}. Open the admin dashboard to reply.")
         except Exception:
             logger.warning("Could not notify administrator about a support ticket")
+
+    # Notify all admins in parallel instead of one by one.
+    await asyncio.gather(*(_notify(admin_id) for admin_id in settings.admin_ids))
 
 
 @router.message(Command("admin"))
@@ -895,9 +1011,15 @@ async def admin_command(message: Message):
         await message.answer("Administrator access is not allowed.")
         return
     async with SessionLocal() as session:
-        pending = await session.scalar(select(func.count(Order.id)).where(Order.status == "pending"))
-        orders = await session.scalar(select(func.count(Order.id)))
-        customers = await session.scalar(select(func.count(Customer.telegram_id)))
+        pending, orders, customers = (
+            await session.execute(
+                select(
+                    select(func.count(Order.id)).where(Order.status == "pending").scalar_subquery(),
+                    select(func.count(Order.id)).scalar_subquery(),
+                    select(func.count(Customer.telegram_id)).scalar_subquery(),
+                )
+            )
+        ).one()
     await message.answer(
         f"Admin overview\nOrders: {orders or 0}\nPending payment: {pending or 0}\nCustomers: {customers or 0}\n"
         "Manage products, payments, support and campaigns from the secure admin dashboard."
@@ -942,7 +1064,9 @@ async def main():
         raise RuntimeError("DATABASE_URL is required to start the Telegram worker")
     bot = Bot(settings.bot_token)
     dispatcher = Dispatcher(storage=MemoryStorage())
+    dispatcher.update.outer_middleware(TimingMiddleware())
     dispatcher.include_router(router)
+    await bot.me()  # warm the bot-info cache before the first user arrives
     monitor_task = asyncio.create_task(payment_monitor(bot))
     try:
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
@@ -954,4 +1078,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    if uvloop is not None:
+        uvloop.install()
     asyncio.run(main())
