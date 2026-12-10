@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -56,10 +57,10 @@ router = Router()
 # Tunables
 # --------------------------------------------------------------------------
 SETTINGS_TTL = 15.0      # seconds a shop setting is cached
-EMOJI_TTL = 60.0         # seconds the custom emoji map is cached
+EMOJI_TTL = 60.0         # seconds the custom emoji map / main menu is cached
 STATS_TTL = 20.0         # seconds the public stats are cached
 SLOW_UPDATE_MS = 300     # log updates slower than this
-PRODUCT_LIMIT = 50       # max products listed per view (lower = faster)
+PAGE_SIZE = 8            # products per page (one message per page)
 
 # Settings that affect where money goes are always read fresh.
 FRESH_SETTINGS = {"usdt_wallet", "bsc_confirmations"}
@@ -68,6 +69,9 @@ FRESH_SETTINGS = {"usdt_wallet", "bsc_confirmations"}
 # Tiny in-process TTL cache
 # --------------------------------------------------------------------------
 _cache: dict[str, tuple[float, object]] = {}
+
+# product_id -> Telegram file_id, so photos are not re-downloaded from the URL every time
+_photo_ids: dict[int, str] = {}
 
 
 def _cache_get(key: str):
@@ -101,31 +105,40 @@ class TimingMiddleware(BaseMiddleware):
                 logger.warning("slow update %s: %.0f ms", type(event).__name__, ms)
 
 
-# Built once instead of on every call.
-_MAIN_MENU = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [
-            InlineKeyboardButton(text="Shop", callback_data="menu:shop"),
-            InlineKeyboardButton(text="Categories", callback_data="menu:categories"),
-        ],
-        [
-            InlineKeyboardButton(text="Hot Deals", callback_data="menu:hot"),
-            InlineKeyboardButton(text="Orders", callback_data="menu:orders"),
-        ],
-        [
-            InlineKeyboardButton(text="Profile", callback_data="menu:profile"),
-            InlineKeyboardButton(text="Referral", callback_data="menu:referral"),
-        ],
-        [
-            InlineKeyboardButton(text="Statistics", callback_data="menu:stats"),
-            InlineKeyboardButton(text="Support", callback_data="menu:support"),
-        ],
-    ]
-)
+# --------------------------------------------------------------------------
+# Main menu with custom emoji icons on the buttons (Bot API 9.4+).
+# Add CustomEmoji rows with these labels in the admin dashboard:
+#   shop, categories, hot, orders, profile, referral, stats, support
+# The bot owner needs Telegram Premium (or a Fragment username) for icons to show.
+# --------------------------------------------------------------------------
+MENU_ITEMS = [
+    [("Shop", "shop"), ("Categories", "categories")],
+    [("Hot Deals", "hot"), ("Orders", "orders")],
+    [("Profile", "profile"), ("Referral", "referral")],
+    [("Statistics", "stats"), ("Support", "support")],
+]
 
 
-def main_menu() -> InlineKeyboardMarkup:
-    return _MAIN_MENU
+async def main_menu() -> InlineKeyboardMarkup:
+    cached = _cache_get("main_menu")
+    if cached is not None:
+        return cached
+    async with SessionLocal() as session:
+        ids = await _emoji_ids(session)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=text,
+                    callback_data=f"menu:{key}",
+                    icon_custom_emoji_id=ids.get(key),  # None = no icon
+                )
+                for text, key in row
+            ]
+            for row in MENU_ITEMS
+        ]
+    )
+    return _cache_set("main_menu", keyboard, EMOJI_TTL)
 
 
 async def _setting(session, key: str, default: str) -> str:
@@ -152,6 +165,16 @@ async def _send_formatted(message: Message, text: str, emoji_ids: dict[str, str]
     rendered, entity_data = render_custom_emojis(text, emoji_ids)
     entities = [MessageEntity(**entity) for entity in entity_data]
     await message.answer(rendered, entities=entities or None, **kwargs)
+
+
+async def _edit_or_send(message: Message, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Edit the message in place (fast, no new message); fall back to sending if it can't be edited."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc):
+            return
+        await message.answer(text, reply_markup=reply_markup)
 
 
 async def ensure_customer(user, start_param: str | None = None) -> Customer:
@@ -200,21 +223,21 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
     args = (message.text or "").split(maxsplit=1)
     start_param = args[1] if len(args) > 1 else None
-    # Independent work runs concurrently.
+
     async def _shop_name() -> str:
         async with SessionLocal() as session:
             return await _setting(session, "shop_name", settings.shop_name)
 
-    _, shop_name = await asyncio.gather(
-        ensure_customer(message.from_user, start_param), _shop_name()
+    _, shop_name, menu_kb = await asyncio.gather(
+        ensure_customer(message.from_user, start_param), _shop_name(), main_menu()
     )
-    await message.answer(f"Welcome to {shop_name}. Choose an option:", reply_markup=main_menu())
+    await message.answer(f"Welcome to {shop_name}. Choose an option:", reply_markup=menu_kb)
 
 
 @router.message(Command("menu"))
 async def menu(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Choose an option:", reply_markup=main_menu())
+    await message.answer("Choose an option:", reply_markup=await main_menu())
 
 
 @router.message(Command("subscribe"))
@@ -243,7 +266,7 @@ async def menu_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
     await state.clear()
     action = callback.data.split(":", 1)[1]
     if action == "shop":
-        await show_products(callback.message, query=None)
+        await show_products(callback.message)
     elif action == "hot":
         await show_products(callback.message, hot=True)
     elif action == "categories":
@@ -256,6 +279,8 @@ async def menu_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         await show_referral(callback.from_user.id, callback.message, bot)
     elif action == "stats":
         await show_stats(callback.message)
+    elif action == "back":
+        await _edit_or_send(callback.message, "Choose an option:", await main_menu())
     elif action == "support":
         await state.set_state(CheckoutState.waiting_for_support)
         async with SessionLocal() as session:
@@ -266,7 +291,16 @@ async def menu_action(callback: CallbackQuery, state: FSMContext, bot: Bot):
         )
 
 
-async def show_products(message: Message, query=None, *, hot: bool = False, category_id: int | None = None):
+async def show_products(
+    message: Message,
+    query=None,
+    *,
+    hot: bool = False,
+    category_id: int | None = None,
+    page: int = 0,
+    edit: bool = False,
+):
+    """One message with a paginated button list instead of one message per product."""
     async with SessionLocal() as session:
         statement = select(Product).where(Product.is_active.is_(True), Product.stock > 0)
         if hot:
@@ -274,25 +308,55 @@ async def show_products(message: Message, query=None, *, hot: bool = False, cate
         if category_id is not None:
             statement = statement.where(Product.category_id == category_id)
         products = (
-            await session.scalars(statement.order_by(Product.created_at.desc()).limit(PRODUCT_LIMIT))
+            await session.scalars(
+                statement.order_by(Product.created_at.desc())
+                .offset(page * PAGE_SIZE)
+                .limit(PAGE_SIZE + 1)
+            )
         ).all()
+    has_next = len(products) > PAGE_SIZE
+    products = products[:PAGE_SIZE]
     if not products:
-        await message.answer("There are no available products in this section yet.", reply_markup=main_menu())
+        await message.answer("There are no available products in this section yet.", reply_markup=await main_menu())
         return
-    for product in products:
-        title = f"⭐ {product.name} — {product.price_usdt} USDT"
-        title_entities = (
-            [MessageEntity(type="custom_emoji", offset=0, length=1, custom_emoji_id=product.custom_emoji_id)]
-            if product.custom_emoji_id
-            else None
-        )
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="View product", callback_data=f"product:{product.id}")]]
-        )
-        if product.image_url:
-            await message.answer_photo(product.image_url, caption=title, caption_entities=title_entities, reply_markup=keyboard)
-        else:
-            await message.answer(title, entities=title_entities, reply_markup=keyboard)
+
+    scope = "hot" if hot else (f"c{category_id}" if category_id is not None else "all")
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{product.name} — {product.price_usdt} USDT",
+                callback_data=f"product:{product.id}",
+                icon_custom_emoji_id=product.custom_emoji_id or None,
+            )
+        ]
+        for product in products
+    ]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀ Prev", callback_data=f"page:{scope}:{page - 1}"))
+    if has_next:
+        nav.append(InlineKeyboardButton(text="Next ▶", callback_data=f"page:{scope}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="Main menu", callback_data="menu:back")])
+
+    title = "Hot deals" if hot else "Products"
+    text = f"{title} — page {page + 1}. Choose a product:"
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        await _edit_or_send(message, text, markup)
+    else:
+        await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("page:"))
+async def product_page(callback: CallbackQuery):
+    await callback.answer()
+    _, scope, page_raw = callback.data.split(":")
+    kwargs = {"hot": scope == "hot"}
+    if scope.startswith("c"):
+        kwargs["category_id"] = int(scope[1:])
+    await show_products(callback.message, page=max(int(page_raw), 0), edit=True, **kwargs)
 
 
 async def show_categories(message: Message):
@@ -303,13 +367,14 @@ async def show_categories(message: Message):
             )
         ).all()
     if not categories:
-        await message.answer("Categories are not available yet.", reply_markup=main_menu())
+        await message.answer("Categories are not available yet.", reply_markup=await main_menu())
         return
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=category.name, callback_data=f"category:{category.id}")]
             for category in categories
         ]
+        + [[InlineKeyboardButton(text="Main menu", callback_data="menu:back")]]
     )
     await message.answer("Browse a category:", reply_markup=keyboard)
 
@@ -350,9 +415,14 @@ async def product_detail(callback: CallbackQuery, state: FSMContext):
     )
     # Session is released before the Telegram network call.
     if image_url:
-        await callback.message.answer_photo(
-            image_url, caption=rendered, caption_entities=entities or None, reply_markup=keyboard
+        sent = await callback.message.answer_photo(
+            _photo_ids.get(product_pk, image_url),
+            caption=rendered,
+            caption_entities=entities or None,
+            reply_markup=keyboard,
         )
+        if sent.photo:
+            _photo_ids[product_pk] = sent.photo[-1].file_id
     else:
         await callback.message.answer(rendered, entities=entities or None, reply_markup=keyboard)
 
@@ -378,7 +448,7 @@ async def toggle_points(callback: CallbackQuery, state: FSMContext):
         if not product or not customer:
             await callback.answer("Product not found.", show_alert=True)
             return
-        loyalty_config = await load_loyalty_config(session)  # loaded once
+        loyalty_config = await load_loyalty_config(session)
         loyalty_balance = customer.loyalty_points
         amount = product.price_usdt
         coupon = await session.get(Coupon, data["coupon_id"]) if data.get("coupon_id") else None
@@ -446,7 +516,7 @@ async def prompt_coupon(callback: CallbackQuery, state: FSMContext):
 @router.message(Command("cancel"))
 async def cancel_action(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Checkout was cancelled.", reply_markup=main_menu())
+    await message.answer("Checkout was cancelled.", reply_markup=await main_menu())
 
 
 @router.message(CheckoutState.waiting_for_coupon, F.text)
@@ -499,7 +569,7 @@ async def apply_coupon(message: Message, state: FSMContext, bot: Bot):
             if order.delivery_status == "manual":
                 await message.answer(
                     f"Your coupon covered order {order.order_code}. No payment was created. Contact support for manual delivery.",
-                    reply_markup=main_menu(),
+                    reply_markup=await main_menu(),
                 )
             else:
                 delivered = await deliver_order(bot, order.id)
@@ -507,7 +577,7 @@ async def apply_coupon(message: Message, state: FSMContext, bot: Bot):
                     f"Your coupon covered order {order.order_code}. "
                     + ("The digital product has been sent." if delivered else "Delivery is being prepared; check Orders for updates.")
                 )
-                await message.answer(message_text, reply_markup=main_menu())
+                await message.answer(message_text, reply_markup=await main_menu())
             return
         wallet = await _setting(session, "usdt_wallet", settings.usdt_bep20_wallet)
         points_row = await _points_row(session, message.from_user.id, product_id, bool(data.get("use_points")))
@@ -578,7 +648,7 @@ async def _make_order(
     points_used, points_discount = 0, Decimal("0")
     loyalty_config = None
     if use_points and amount > 0:
-        loyalty_config = await load_loyalty_config(session)  # loaded once, reused below
+        loyalty_config = await load_loyalty_config(session)
         locked_customer = await session.scalar(
             select(Customer).where(Customer.telegram_id == customer_id).with_for_update()
         )
@@ -841,17 +911,16 @@ async def verify_usdt_hash(message: Message, state: FSMContext, bot: Bot):
             text += " Your digital product has been sent."
         else:
             text += " Delivery is being prepared; check Orders for the latest status."
-        await message.answer(text, reply_markup=main_menu())
+        await message.answer(text, reply_markup=await main_menu())
     else:
         await message.answer(
             f"Transfer found with {count} confirmations. The bot will keep checking and deliver after {required} confirmations.",
-            reply_markup=main_menu(),
+            reply_markup=await main_menu(),
         )
 
 
 async def show_orders(user_id: int, message: Message):
     async with SessionLocal() as session:
-        # Single JOIN instead of one query per order (N+1).
         rows = (
             await session.execute(
                 select(Order, Product.name)
@@ -862,19 +931,18 @@ async def show_orders(user_id: int, message: Message):
             )
         ).all()
     if not rows:
-        await message.answer("You do not have any orders yet.", reply_markup=main_menu())
+        await message.answer("You do not have any orders yet.", reply_markup=await main_menu())
         return
     lines = [
         f"{order.order_code} — {name or 'Product'} — {order.amount_usdt} USDT — {order.status}"
         for order, name in rows
     ]
-    await message.answer("\n".join(lines), reply_markup=main_menu())
+    await message.answer("\n".join(lines), reply_markup=await main_menu())
 
 
 async def show_profile(user_id: int, message: Message):
     async with SessionLocal() as session:
         customer = await session.get(Customer, user_id)
-        # count + sum in one query instead of two.
         count, spent = (
             await session.execute(
                 select(func.count(Order.id), func.coalesce(func.sum(Order.amount_usdt), 0)).where(
@@ -901,7 +969,7 @@ async def show_profile(user_id: int, message: Message):
     await message.answer(
         f"Profile\nName: {customer.first_name or 'Customer'}\nTelegram ID: {user_id}\nCompleted orders: {count or 0}\n"
         f"Total spent: {spent or 0} USDT\nReferral balance: {customer.referral_balance} USDT{loyalty_text}",
-        reply_markup=main_menu(),
+        reply_markup=await main_menu(),
     )
 
 
@@ -912,7 +980,6 @@ async def show_referral(user_id: int, message: Message, bot: Bot):
         enabled = (await _setting(session, "referrals_enabled", "true")).lower() == "true"
         reward = await _setting(session, "referral_reward_percent", "5")
         config = await load_referral_config(session)
-        # qualified + earned in one query instead of two.
         qualified_raw, earned_raw = (
             await session.execute(
                 select(
@@ -931,9 +998,9 @@ async def show_referral(user_id: int, message: Message, bot: Bot):
         referral_code = customer.referral_code
         referral_balance = customer.referral_balance
     if not enabled:
-        await message.answer("Referrals are currently disabled.", reply_markup=main_menu())
+        await message.answer("Referrals are currently disabled.", reply_markup=await main_menu())
         return
-    bot_user = await bot.me()  # cached by aiogram after the first call
+    bot_user = await bot.me()
     link = f"https://t.me/{bot_user.username}?start={referral_code}"
     points_text = ""
     if config.inviter_points or config.invitee_points or config.milestones:
@@ -948,7 +1015,7 @@ async def show_referral(user_id: int, message: Message, bot: Bot):
     await message.answer(
         f"Your referral link:\n{link}\n\nInvited customers: {count or 0}\nReward rate: {reward}% of eligible completed purchases\n"
         f"Referral balance: {referral_balance} USDT{points_text}",
-        reply_markup=main_menu(),
+        reply_markup=await main_menu(),
     )
 
 
@@ -957,7 +1024,6 @@ async def show_stats(message: Message):
     if cached is None:
         async with SessionLocal() as session:
             done = Order.status.in_(["paid", "delivered"])
-            # Three aggregates in one round trip.
             row = (
                 await session.execute(
                     select(
@@ -971,7 +1037,7 @@ async def show_stats(message: Message):
     order_count, customer_count, revenue = cached
     await message.answer(
         f"Shop statistics\nCompleted orders: {order_count or 0}\nCustomers: {customer_count or 0}\nVerified revenue: {revenue or 0} USDT",
-        reply_markup=main_menu(),
+        reply_markup=await main_menu(),
     )
 
 
@@ -993,7 +1059,7 @@ async def create_support_ticket(message: Message, state: FSMContext, bot: Bot):
         await session.commit()
         ticket_id = ticket.id
     await state.clear()
-    await message.answer(f"Support ticket #{ticket_id} has been opened. We will reply here.", reply_markup=main_menu())
+    await message.answer(f"Support ticket #{ticket_id} has been opened. We will reply here.", reply_markup=await main_menu())
 
     async def _notify(admin_id: int):
         try:
@@ -1001,7 +1067,6 @@ async def create_support_ticket(message: Message, state: FSMContext, bot: Bot):
         except Exception:
             logger.warning("Could not notify administrator about a support ticket")
 
-    # Notify all admins in parallel instead of one by one.
     await asyncio.gather(*(_notify(admin_id) for admin_id in settings.admin_ids))
 
 
@@ -1042,7 +1107,7 @@ async def admin_stock(message: Message):
             return
         product.stock = int(parts[2])
         await session.commit()
-    await message.answer(f"Stock updated for product {product.id}.")
+    await message.answer(f"Stock updated for product {parts[1]}.")
 
 
 @router.message(CheckoutState.waiting_for_hash)
